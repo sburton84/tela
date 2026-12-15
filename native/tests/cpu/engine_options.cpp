@@ -2138,6 +2138,17 @@ int main(int argc, char** argv) {
                     ext_at_parsed.guide_clips[1].path == "/home/user@work/clip@v2.mp4" &&
                     ext_at_parsed.guide_clips[1].frame_index == 0,
                 "--extend preserves '@' in directory and file names");
+        const std::vector<std::string_view> ext_from = {"extend=prev.safetensors:from=-39",
+                                                        "extend=C:\\out\\h3_lq_00001:39:from=51:at=-39:soft"};
+        const model::Options ext_from_parsed = model::parse(ext_from);
+        require(ext_from_parsed.guide_clips.size() == 2 && ext_from_parsed.guide_clips[0].path == "prev.safetensors" &&
+                    ext_from_parsed.guide_clips[0].from_frame == -39 && ext_from_parsed.guide_clips[0].max_frames == 0 &&
+                    ext_from_parsed.guide_clips[1].path == "C:\\out\\h3_lq_00001" &&
+                    ext_from_parsed.guide_clips[1].from_frame == 51 && ext_from_parsed.guide_clips[1].max_frames == 39 &&
+                    ext_from_parsed.guide_clips[1].frame_index == -39 &&
+                    ext_from_parsed.guide_clips[1].mode == engine::AnchorMode::cond,
+                "--extend :from=<idx> parses on latent files and package folders");
+        require(ext_def_parsed.guide_clips[0].from_frame == 0, "bare --extend reads from the source start");
         const std::vector<std::string_view> ext_clear = {"extend=clip_a.mp4:5", "extend=off"};
         require(model::parse(ext_clear).guide_clips.empty(), "extend=off clears specs");
         const std::vector<std::string_view> ext_clear_none = {"extend=clip_a.mp4:5", "extend=none"};
@@ -2152,7 +2163,8 @@ int main(int argc, char** argv) {
                                     "extend=clip.mp4:5:mode=cond", "extend=clip.mp4:39@0", "extend=clip.mp4:at=",
                                     "extend=clip.mp4:at=abc", "extend=:", "extend=clip.mp4:audio:no-audio",
                                     "extend=clip.mp4:soft:soft", "extend=clip.mp4:5:22",
-                                    "extend=clip.mp4:at=0:at=-39", "extend=clip.mp4:bogus"}) {
+                                    "extend=clip.mp4:at=0:at=-39", "extend=clip.mp4:bogus", "extend=clip.mp4:from=",
+                                    "extend=clip.mp4:from=abc", "extend=clip.mp4:from=0:from=-39"}) {
           const std::vector<std::string_view> one = {bad_ext};
           require(!check::error_of([&] { (void)model::parse(one); }).empty(),
                   std::string("invalid --extend must throw: ") + bad_ext);

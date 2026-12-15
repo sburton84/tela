@@ -32,6 +32,7 @@ struct RenderCli {
   RefBundle refs;
   std::vector<fs::path> batch_guides;
   fs::path output;
+  std::optional<fs::path> save_latent;
   std::string request, name, shots, from;
   bool has_prompt = false;
   bool has_name = false;
@@ -114,6 +115,21 @@ void write_latent_output(const tela_engine* eng, const tela_outputs& out, const 
   if (spec.family && *spec.family) meta.emplace_back("family", spec.family);
   if (!metadata_json.empty()) meta.emplace_back("tela", std::string(metadata_json));
   write_safetensors(dst, tensors, meta);
+}
+
+void save_latent_beside(const tela_engine* eng, const tela_outputs& out, const tela_output_spec& spec,
+                        const fs::path& media, const fs::path& target, const output_name::Fields& fields,
+                        std::string_view metadata_json) {
+  fs::path want = target;
+  if (want.empty()) {
+    want = media;
+    want.replace_extension(".safetensors");
+  }
+  output_name::ReservedPath reserved =
+      output_name::reserve({want, {}, {}, false, output_name::overwrite_enabled()}, fields);
+  write_latent_output(eng, out, spec, reserved.path(), metadata_json);
+  reserved.commit();
+  log("saved", "latent " + parse::utf8_from_path(reserved.path()));
 }
 
 RenderSpec make_resolved_spec(const RenderSpec& base, const engine::RenderMeta& meta, const tela_engine* eng,
@@ -258,6 +274,13 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       }
     } else if (norm == "output") {
       cli.output = cur.need(key, eq);
+    } else if (norm == "save-latent") {
+      const std::string val = cur.opt(eq);
+      const std::string low = ascii_lower(parse::trim(val));
+      if (low == "on" || low == "true" || low == "1") cli.save_latent = fs::path{};
+      else if (is_off_token(low) || low == "false" || low == "0") cli.save_latent.reset();
+      else if (is_latent_output_ext(parse::path_from_utf8(val))) cli.save_latent = parse::path_from_utf8(val);
+      else usage("--save-latent wants on, off, or a <path.safetensors>, got '" + val + "'");
     } else if (norm == "name") {
       cli.name = cur.need(key, eq);
       cli.has_name = true;
@@ -314,6 +337,9 @@ RenderCli parse_args(const std::vector<std::string>& args) {
   if (cli.spec.width > 0 && cli.spec.height == 0) usage("--width requires --height");
   if (cli.spec.height > 0 && cli.spec.width == 0) usage("--height requires --width");
   if (!cli.request.empty() && cli.output.empty()) usage("--request requires -o <latent.safetensors>");
+  if (cli.save_latent && !cli.request.empty()) usage("--save-latent cannot be combined with --request");
+  if (cli.save_latent && is_latent_output_ext(cli.output))
+    usage("--save-latent is redundant with -o <path.safetensors>, which already writes the latent");
   if (!cli.shots.empty() && !cli.batch_guides.empty()) usage("--shots cannot be combined with --guides");
   if (!cli.shots.empty() && !cli.request.empty()) usage("--shots cannot be combined with --request");
   if (!cli.from.empty() && !cli.request.empty()) usage("--from cannot be combined with --request");
@@ -492,6 +518,9 @@ void run_dry_run(const RenderCli& cli) {
       {"refs", cli.spec.refs},
       {"options", cli.spec.options},
       {"output", cli.output.string()},
+      {"save_latent", cli.save_latent ? (cli.save_latent->empty() ? std::string("beside output")
+                                                                    : parse::utf8_from_path(*cli.save_latent))
+                                      : std::string{}},
       {"metadata", metadata_mode_name(cli.metadata)},
       {"shots_count", shots.size()},
   };
@@ -668,6 +697,8 @@ void run_clips(const RenderCli& cli) {
     throw std::runtime_error("--" + lkey + " outputs latents and requires -o <path.safetensors>");
   if (is_decode_disabled(cli.spec.options) && !is_latent_out)
     throw std::runtime_error("--decode=off outputs latents and requires -o <path.safetensors>");
+  if (cli.save_latent && !is_off_token(find_option_value(cli.spec.options, "upscaler")))
+    throw std::runtime_error("--save-latent cannot be combined with --upscaler (the latent would not match the upscaled video)");
   const bool is_upscaler = pre_target.standalone_upscaler || (pre_probed && pre_probed->spec.is_upscaler);
   const bool image_only_model = pre_probed && !pre_probed->spec.supports_video;
   const bool upscaler_image_in = is_upscaler && cli.refs.guides.empty() && !is_batch && !cli.refs.sheets.empty();
@@ -800,6 +831,8 @@ void run_clips(const RenderCli& cli) {
           reserved->commit();
           if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(dst, resolved);
         }
+        if (cli.save_latent)
+          save_latent_beside(engine.handle, out, out_meta, dst, *cli.save_latent, post_fields, embed_json);
       }
       if (!had_preview) {
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -826,6 +859,7 @@ void run_shots(const RenderCli& cli) {
   if (cli.has_prompt) throw std::runtime_error("--shots cannot be combined with --prompt");
   if (is_latent_output_ext(cli.output))
     throw std::runtime_error("--shots cannot be combined with .safetensors latent output");
+  if (cli.save_latent) throw std::runtime_error("--shots cannot be combined with --save-latent");
   if (const std::string lkey = active_latent_only_key(cli.spec.options); !lkey.empty())
     throw std::runtime_error("--shots cannot be combined with --" + lkey);
   if (is_decode_disabled(cli.spec.options))

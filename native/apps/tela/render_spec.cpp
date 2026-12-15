@@ -186,7 +186,8 @@ bool is_signed_digits(std::string_view sv) {
 
 bool is_extend_modifier(std::string_view sfx) {
   return sfx == "soft" || sfx == "audio" || sfx == "no-audio" || sfx == "no_audio" || is_digits(sfx) ||
-         (sfx.starts_with("at=") && is_signed_digits(sfx.substr(3)));
+         (sfx.starts_with("at=") && is_signed_digits(sfx.substr(3))) ||
+         (sfx.starts_with("from=") && is_signed_digits(sfx.substr(5)));
 }
 
 }
@@ -263,7 +264,8 @@ std::string MediaResolver::materialize_upload(std::string_view param, std::strin
                                               std::string_view content_type, std::string_view fallback_ext) const {
   if (bytes.empty()) throw BadRequest("'" + std::string(param) + "' upload is empty", std::string(param));
   if (work_dir.empty() || !temps) throw std::runtime_error("media upload work_dir is not configured");
-  const std::string ext = pick_upload_ext(filename, content_type, fallback_ext, normalize_key(param) == "canvas");
+  const std::string norm = normalize_key(param);
+  const std::string ext = pick_upload_ext(filename, content_type, fallback_ext, norm == "canvas" || norm == "extend");
   const std::uint64_t n = seq ? (seq->fetch_add(1, std::memory_order_relaxed) + 1) : random_seed();
   const fs::path dst = work_dir / ("in_" + std::to_string(n) + "_" + std::to_string(random_seed()) + ext);
   write_bytes_atomic(dst, bytes);
@@ -888,7 +890,7 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
       throw BadRequest("'" + param + "' must be a bare model identifier without path separators", param, 400, "invalid_value");
     if (def->http == engine::HttpPolicy::upload_only && !trusted_upload_path && low != "off" && low != "none" &&
         !(res.allow_local_paths && !value.starts_with("data:"))) {
-      const auto& field = key == "canvas" && value.starts_with("data:") ? key : param;
+      const auto& field = (key == "canvas" || key == "extend") && value.starts_with("data:") ? key : param;
       try {
         const auto [media_base, media_suffix] = split_media_option_modifiers(value, key);
         spec.options.push_back(key + "=" + res.resolve_media(field, media_base) + std::string(media_suffix));

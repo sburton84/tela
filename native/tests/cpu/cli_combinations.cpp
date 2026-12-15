@@ -550,6 +550,29 @@ void test_utf8_multilingual_cli_and_prompt_files() {
   }
 
   {
+    const auto save_latent = [&](std::vector<std::string> extra) {
+      std::vector<std::string> args = {"render", "--prompt", "hi", "--models", models_utf8, "--dry-run"};
+      args.insert(args.end(), extra.begin(), extra.end());
+      return run_tela(bin, args);
+    };
+    const auto [beside_code, beside] = save_latent({"--save-latent"});
+    require(beside_code == 0 && nlohmann::json::parse(beside).at("save_latent") == "beside output",
+            "bare --save-latent writes beside the output: " + beside);
+    const auto [path_code, path_out] = save_latent({"--save-latent", "keep/a.safetensors"});
+    require(path_code == 0 && nlohmann::json::parse(path_out).at("save_latent") == "keep/a.safetensors",
+            "--save-latent <path> keeps the explicit path: " + path_out);
+    const auto [off_code, off_out] = save_latent({"--save-latent", "on", "--save-latent=off"});
+    require(off_code == 0 && nlohmann::json::parse(off_out).at("save_latent") == "",
+            "--save-latent=off clears an earlier flag: " + off_out);
+    const auto [ext_code, ext_out] = save_latent({"--save-latent", "a.mp4"});
+    require(ext_code != 0, "--save-latent rejects non-.safetensors paths");
+    require_err("--save-latent a.mp4", ext_out, "<path.safetensors>");
+    const auto [dup_code, dup_out] = save_latent({"--save-latent", "-o", "a.safetensors"});
+    require(dup_code != 0, "--save-latent rejects -o <latent>");
+    require_err("--save-latent -o a.safetensors", dup_out, "redundant");
+  }
+
+  {
     const fs::path plain_file = tmp.dir / "multilingual_utf8.txt";
     write_raw_file(plain_file, multi_prompt + "\n");
     const auto [code, out] =

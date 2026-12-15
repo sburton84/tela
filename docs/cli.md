@@ -453,6 +453,18 @@ tela render \
   --prompt "She turns toward the window as rain clears and footsteps fade down the corridor." \
   -o continued.mp4
 
+# 9c. Latent Continuation & Seamless Loops (--save-latent + --extend <latent>)
+# --save-latent writes the raw video+audio latent beside the .mp4 (same stem, .safetensors). Feeding it back to
+# --extend skips the decode -> re-encode round trip. :from=<idx> picks the source start frame (negative counts from
+# the end). Latent sources need :from on a 17-frame boundary (51 with audio), and the render must match their size.
+# A ComfyUI MiniMax H3 package folder (or its latent.safetensors) loads the same way.
+# Use 39+51k clip lengths (90, 141, 192, 243...) so the last 39 frames land on the shared audio+video boundary.
+tela render --frames 243 --prompt @a.txt -o a.mp4 --save-latent
+tela render --frames 243 --prompt @b.txt --extend a.safetensors:from=-39 -o b.mp4 --save-latent
+# Loop: A's last 39 frames open the clip and A's first 39 frames close it.
+tela render --frames 243 --prompt @loop.txt \
+  --extend a.safetensors:from=-39 --extend a.safetensors:39:at=-39 -o loop.mp4
+
 # 10a. Viggle Remake 6-Step Character-Sheet Swap at 0.57 MP (--ref guide.mp4:0.28mp cuts wall time by 27.5% vs 1:1 guide)
 tela render --preset viggle-remake \
   --checkpoint viggle_remake_swap_pruned_int8_convrot.safetensors \
@@ -1105,10 +1117,11 @@ python3 tools/calibrate_plato_key.py \
 | `--remake <on\|off>` | `off` (`on` in `--preset viggle-remake`) | Enable [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) pipeline (text-only 2 fps Qwen3-VL conditioning, 1:1 cover-cropped guide unless `:Xmp` is specified on `--ref`, `[guide, sheets]` ref order, held clean target audio); requires explicit `--checkpoint` |
 | `--pins <csv>` | empty | Pin each `--ref` image as a keyframe at the given output frame indices (e.g. `0` or `12,184`); one entry per `--ref` image, where `none` (also `off`, `-`, `x`) leaves that image a plain character sheet (e.g. `--pins none,0` pins only the second); combines with `--first-frame`/`--last-frame` when frame indices do not collide |
 | `--keyframe-until <float>` | `0.0` (`0.9` in `--preset viggle-remake`) | Drop pinned keyframes on steps where `sigma < keyframe-until` (`0.0` keeps keyframes for all steps; `0.9` keeps steps 0..3 and releases steps 4..5) |
-| `--extend <spec>` | — | Repeatable video + audio continuation anchor: `<path>[:<frames>][:at=<idx>][:no-audio][:soft]` (default locks the clip's video + audio at frame `0` on `5+17k` / `39+51k` boundaries; `:at=<idx>` sets frame offset, negative counts from end; `:no-audio` skips clip audio; `:soft` uses soft conditioning for arbitrary frame counts or `--latent-upscaler`; `off`/`none` clears; an omitted `--size`/`--megapixels` inherits the clip's geometry) |
+| `--extend <spec>` | — | Repeatable video + audio continuation anchor: `<path>[:<frames>][:at=<idx>][:from=<idx>][:no-audio][:soft]` where `<path>` is a video, a latent `.safetensors` (from `--save-latent` or `-o x.safetensors`), or a ComfyUI MiniMax H3 package folder (default locks the clip's video + audio at frame `0` on `5+17k` / `39+51k` boundaries; `:at=<idx>` sets frame offset, negative counts from end; `:from=<idx>` sets the source start frame, negative counts from the source end (latent sources: multiple of `17`, or `51` with audio); `:no-audio` skips clip audio; `:soft` uses soft conditioning for arbitrary frame counts or `--latent-upscaler`; `off`/`none` clears; an omitted `--size`/`--megapixels` inherits the clip's geometry) |
 | `--prompt <text\|@file>` | required | Positive prompt string or `@path/to/prompt.txt` |
 | `--prompt-neg <text\|@file>` | empty | Negative prompt, used when `--cfg > 1.0` |
 | `-o <path>` | auto in `$TELA_OUTPUT_DIR` | Output `.mp4`, `.png`, `.jpg`, `.webp`, or directory |
+| `--save-latent [on\|off\|<path>]` | off | Also write the render's video + audio latent (`tela_av_latent_v1` `.safetensors`) beside the media output (bare flag) or at `<path>`; never overwrites unless `TELA_OVERWRITE=1`. Not with `--upscaler`, `--shots`, `--request`, or `-o x.safetensors` |
 | `--name <template>` | `$TELA_OUTPUT_NAME` | Filename template when `-o` is omitted or a directory (supports `%date:...%`, `%time:...%`, `%counter%`, `%prompt%`, `%guide%`, `%ref%`, `%seed%`, `%model%`, `%quant%`, `%w%`, `%h%`, `%frames%`, and `/` subfolders) |
 | `--metadata <mode>` | `embed` | Render metadata export for `tela render`: `embed` (default: writes PNG `tEXt` chunk `tela`, MP4/image ffmpeg `comment` tag, or `.safetensors` header `tela` key with replayable `RenderSpec` JSON + `tela_version`), `sidecar` (atomically writes `<out>.json` beside the output), or `none` (clean output with no metadata for social uploads) |
 | `--from <path>` | off | Load a saved `RenderSpec` from an embedded `.png`, `.mp4`/`.mov`/`.mkv`/`.jpg`/`.webp`, `.safetensors`, or `.json` sidecar to recreate 1:1; any explicit CLI flags override the loaded fields (never overwrites the source file unless `-o` is given) |

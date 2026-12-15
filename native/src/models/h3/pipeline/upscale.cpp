@@ -283,7 +283,7 @@ void check_latent_upscaler_guards(const model::Options& parsed, const engine::Op
     throw engine::ValidationError("latent-upscaler: cannot be combined with --facefix", "latent-upscaler");
   const bool stage2_mask_lock =
       (lu.mode == model::LatentUpscaleMode::split || lu.mode == model::LatentUpscaleMode::refine) &&
-      !parsed.canvas.empty() && !parsed.mask.empty() && !is_latent_canvas_path(parsed.canvas);
+      !parsed.canvas.empty() && !parsed.mask.empty() && !is_latent_path(parsed.canvas);
   const bool refvsr_canvas =
       lu.mode == model::LatentUpscaleMode::refvsr && !parsed.canvas.empty() && parsed.mask.empty();
   if (lu.active() && (!parsed.canvas.empty() || !parsed.mask.empty()) && !stage2_mask_lock && !refvsr_canvas)
@@ -320,7 +320,7 @@ void check_latent_upscaler_guards(const model::Options& parsed, const engine::Op
         std::format("stop-after-step={} must be < total steps ({})", parsed.stop_after_step, known_steps),
         "stop-after-step");
   if (parsed.pack.resume_step > 0) {
-    if (parsed.canvas.empty() || !is_latent_canvas_path(parsed.canvas))
+    if (parsed.canvas.empty() || !is_latent_path(parsed.canvas))
       throw engine::ValidationError("resume-step: requires a latent --canvas <file.safetensors>", "resume-step");
     if (parsed.pack.denoise < 1.f - 1e-6f)
       throw engine::ValidationError("resume-step: cannot be combined with --denoise < 1.0", "resume-step");
@@ -585,7 +585,7 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   s.eff_pack.audio_mode = stage2_audio_mode(opts.latent_upscaler.mode, s.eff_pack.audio_mode, !audio_vae.empty());
 
   const bool stage2_mask_lock =
-      s.canvas.active && !s.canvas.orig_mask.empty() && !opts.canvas.empty() && !is_latent_canvas_path(opts.canvas);
+      s.canvas.active && !s.canvas.orig_mask.empty() && !opts.canvas.empty() && !is_latent_path(opts.canvas);
   std::vector<float> preserved_canvas_audio = std::move(s.canvas.audio);
   const int preserved_audio_samples = s.canvas.audio_samples;
   const int preserved_audio_rate = s.canvas.audio_rate;

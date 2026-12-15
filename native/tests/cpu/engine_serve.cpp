@@ -1253,6 +1253,11 @@ void test_extend_media_modifiers() {
   require(base == "C:\\vid\\clip.mp4" && suffix == ":22:at=-22:no-audio:soft",
           "Windows drive colon survives --extend modifier stripping");
 
+  const std::string from_path = "C:\\out\\a.safetensors:39:from=-39:at=-39";
+  std::tie(base, suffix) = cli::split_media_option_modifiers(from_path, "extend");
+  require(base == "C:\\out\\a.safetensors" && suffix == ":39:from=-39:at=-39",
+          "--extend :from=<idx> splits from latent paths");
+
   const std::string at_path = "/home/user@work/clip@v2.mp4:39:at=-39";
   std::tie(base, suffix) = cli::split_media_option_modifiers(at_path, "extend");
   require(base == "/home/user@work/clip@v2.mp4" && suffix == ":39:at=-39",

@@ -476,6 +476,7 @@ add_library(tela_h3_pipeline STATIC
   src/models/h3/pipeline.cpp
   src/models/h3/pipeline/encode.cpp
   src/models/h3/pipeline/inpaint.cpp
+  src/models/h3/pipeline/latent_file.cpp
   src/models/h3/pipeline/upscale.cpp
 )
 target_link_libraries(tela_h3_pipeline PUBLIC tela_h3_dit tela_h3_video_vae tela_h3_audio_vae tela_h3_latent_upscaler tela_qwen3vl tela_engine_util)

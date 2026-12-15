@@ -140,6 +140,113 @@ void test_remake_audio_sample_limit() {
                  "forced-audio remake rejects an unrepresentable sample count");
 }
 
+struct LatentSource {
+  int frames = 90, t = 0, h = 2, w = 4, audio_t = 0;
+  std::vector<float> video, audio;
+  LatentSource() : t(latent_frames(frames)), audio_t(frames / 3 * 5) {
+    const std::size_t hw = std::size_t(h) * w;
+    video.resize(std::size_t(model::latent_channels) * t * hw);
+    for (std::size_t i = 0; i < video.size(); ++i) video[i] = float(i / hw) + float(i % hw) / 16.f;
+    const std::size_t lanes = std::size_t(model::audio_in) * model::audio_streams;
+    audio.resize(lanes * audio_t);
+    for (std::size_t i = 0; i < audio.size(); ++i) audio[i] = float(i) / 8.f;
+  }
+  float v(int c, int k, int p) const { return video[(std::size_t(c) * t + k) * h * w + p]; }
+  float a(std::size_t lane, int k) const { return audio[lane * audio_t + k]; }
+};
+
+void write_package(const std::filesystem::path& dir, const LatentSource& src) {
+  std::filesystem::create_directories(dir);
+  const auto vb = std::as_bytes(std::span(src.video));
+  const auto ab = std::as_bytes(std::span(src.audio));
+  const std::pair<std::string, TensorView> tensors[] = {
+      {"video", {Dtype::f32, {1, model::latent_channels, src.t, src.h, src.w}, vb.data(), vb.size()}},
+      {"audio", {Dtype::f32, {1, model::audio_in, model::audio_streams, src.audio_t}, ab.data(), ab.size()}}};
+  const std::pair<std::string, std::string> meta[] = {{"format", "h3_lq_package_v1"}};
+  write_safetensors(dir / "latent.safetensors", tensors, meta);
+}
+
+void test_latent_extend() {
+  const check::ScratchDir tmp("latent_extend");
+  const LatentSource src;
+  const std::filesystem::path pkg = tmp.dir / "h3_lq_00001";
+  write_package(pkg, src);
+  check::require(pipeline::is_latent_path(pkg) && pipeline::is_latent_path(tmp.dir / "x.SafeTensors") &&
+                     !pipeline::is_latent_path(tmp.dir) && !pipeline::is_latent_path(tmp.dir / "x.mp4"),
+                 "latent paths: package folders and .safetensors files only");
+  const pipeline::LatentLabel label{"extend", "extend"};
+  const pipeline::LatentFile file = pipeline::read_latents(pkg, label);
+  check::require(file.frames == 90 && file.t == 27 && file.audio_t == 150 && file.video == src.video &&
+                     file.audio == src.audio, "ComfyUI package [1,C,T,H,W] + [1,32,2,A] loads unbatched");
+
+  PackSettings s;
+  s.audio_mode = AudioMode::generate;
+  s.knots = {1.f, 0.f};
+  tela_inputs in{};
+  in.width = src.w * 16, in.height = src.h * 16, in.frames = 141;
+  const Geometry g = geometry(in, s);
+  GuideClipSpec tail{.path = pkg, .from_frame = -39};
+  GuideClipSpec head{.path = pkg, .max_frames = 39, .frame_index = -39};
+  const Keyframe tk = pipeline::slice_latent_keyframe(file, tail, g, true);
+  const Keyframe hk = pipeline::slice_latent_keyframe(file, head, g, true);
+  check::require(tk.frame_index == 0 && hk.frame_index == 102 && tk.t == 12 && hk.t == 12 && tk.audio_t == 65 &&
+                     hk.audio_t == 65 && tk.is_mask_bridge && hk.is_mask_bridge,
+                 "39-frame tail at the start and head at the end resolve to 12 tokens + 65 audio steps");
+
+  Encoded enc;
+  enc.prompt.tags = {1};
+  enc.prompt.states.resize(model::text_dim);
+  enc.keyframes = {tk, hk};
+  const model::Request req = pack(enc, in, s);
+  const std::size_t hw = std::size_t(src.h) * src.w;
+  const std::size_t lanes = std::size_t(model::audio_in) * model::audio_streams;
+  for (int c = 0; c < model::latent_channels; ++c)
+    for (int k = 0; k < 12; ++k)
+      for (std::size_t p = 0; p < hw; ++p) {
+        const std::size_t start = (std::size_t(c) * req.video_t + k) * hw + p;
+        const std::size_t end = (std::size_t(c) * req.video_t + 30 + k) * hw + p;
+        check::require(req.clean_video[start] == src.v(c, 15 + k, int(p)) && req.mask_video[start] == 0.f &&
+                           req.clean_video[end] == src.v(c, k, int(p)) && req.mask_video[end] == 0.f,
+                       "locked spans carry the source tail (tokens 15..26) and head (tokens 0..11) verbatim");
+      }
+  for (std::size_t lane = 0; lane < lanes; ++lane)
+    for (int k = 0; k < 65; ++k) {
+      const std::size_t start = lane * req.audio_t + k, end = lane * req.audio_t + 170 + k;
+      check::require(req.clean_audio[start] == src.a(lane, 85 + k) * req.audio_scale &&
+                         req.clean_audio[end] == src.a(lane, k) * req.audio_scale && req.mask_audio[start] == 0.f &&
+                         req.mask_audio[end] == 0.f,
+                     "locked audio spans carry source steps 85..149 and 0..64 in sampler scale");
+    }
+  check::require(req.mask_video[(std::size_t(12) * hw)] == 1.f, "the middle of the loop stays open");
+
+  GuideClipSpec soft{.path = pkg, .from_frame = 51, .mode = AnchorMode::cond};
+  const Keyframe sk = pipeline::slice_latent_keyframe(file, soft, g, true);
+  check::require(!sk.is_mask_bridge && sk.t == 12 && sk.audio_t == 65 && sk.audio_latent.front() == src.a(0, 85),
+                 ":soft latent anchors keep source audio");
+  GuideClipSpec silent{.path = pkg, .from_frame = -22, .include_audio = false};
+  const Keyframe nk = pipeline::slice_latent_keyframe(file, silent, g, false);
+  check::require(nk.t == 7 && nk.audio_t == 0 && nk.latent.front() == src.v(0, 20, 0),
+                 ":from=-22 without audio slices tokens 20..26");
+
+  const auto rejects = [&](GuideClipSpec spec, const Geometry& geo, bool want_audio, std::string_view reason) {
+    const std::string error = check::error_of([&] { (void)pipeline::slice_latent_keyframe(file, spec, geo, want_audio); });
+    check::require(error.find(reason) != std::string::npos, "expected " + std::string(reason) + ", got: " + error);
+  };
+  rejects({.path = pkg, .from_frame = 10}, g, false, "multiple of 17");
+  rejects({.path = pkg, .from_frame = -22}, g, true, "length 39 + 51k");
+  rejects({.path = pkg, .from_frame = -22, .mode = AnchorMode::cond}, g, true, "51-frame boundary");
+  rejects({.path = pkg, .from_frame = 90}, g, false, "outside the 90-frame source");
+  rejects({.path = pkg, .from_frame = -91}, g, false, "outside the 90-frame source");
+  in.width *= 2;
+  rejects(tail, geometry(in, s), true, "cannot be rescaled");
+
+  const std::filesystem::path batch2 = tmp.dir / "batch2.safetensors";
+  const std::vector<float> two(std::size_t(2) * model::latent_channels * 2 * 2 * 2);
+  write_canvas_fixture(batch2, Dtype::f32, {2, model::latent_channels, 2, 2, 2}, two);
+  check::require(check::error_of([&] { (void)pipeline::probe_latents(batch2, label); }).find("unsupported shape") !=
+                     std::string::npos, "batch > 1 latents are rejected");
+}
+
 void test_latent_canvas_rejections() {
   const check::ScratchDir tmp("invalid_latent_canvas");
   model::Options opts;
@@ -161,7 +268,7 @@ void test_latent_canvas_rejections() {
   rejects("F32, F16 or BF16");
   struct InvalidGrid { std::vector<std::int64_t> shape; const char* reason; };
   for (const auto& [shape, reason] : std::initializer_list<InvalidGrid>{
-           {{channels, 2, 2}, "shape"}, {{1, channels, 2, 2, 2}, "shape"}, {{4, 2, 2, 2}, "shape"},
+           {{channels, 2, 2}, "shape"}, {{2, channels, 2, 2, 2}, "shape"}, {{4, 2, 2, 2}, "shape"},
            {{channels, 0, 2, 2}, "time"}, {{channels, 3, 2, 2}, "time"}, {{channels, 4, 2, 2}, "time"},
            {{channels, 1, 3, 2}, "spatial"}, {{channels, 1, 0, 2}, "spatial"}, {{channels, 1, 2, 3}, "spatial"},
            {{channels, (std::int64_t{1} << 32) + 1, 0, 2}, "time"}}) {
@@ -748,6 +855,7 @@ int main() {
     test_long_window_audio();
     test_remake_audio_sample_limit();
     test_latent_canvas_rejections();
+    test_latent_extend();
     test_mask_spec_and_options();
     test_mask_ops_and_latent_reduction();
     test_mean_reduction_keeps_a_feathered_edge();

@@ -12,7 +12,7 @@
 | **Windowed `warmup:4:5` (recommended for 10–30 s+)** | Multi-window T2V/I2V/multi-speaker dialogue; eliminates ghosting with 0 extra DiT steps | `--window-frames 124 --window-overlap 22 --window-blend warmup:4:5` |
 | **Windowed `pin[:carry]`** | Unguided talking-head speech or multistep samplers (`er_sde`, `res_multistep`, `dpmpp_*`) | `--window-frames 90 --window-overlap 22 --window-blend pin` |
 | **Windowed `average`** | Long guided `--ref guide.mp4` swaps (guide already locks timing) | `--window-frames 124 --window-overlap 22 --window-blend average` |
-| **Clip continuation (`--extend`)** | Seamlessly continue an existing video+audio clip (or bridge two clips) | `--extend clip.mp4[:<frames>][:at=<idx>][:no-audio][:soft]` |
+| **Clip continuation (`--extend`)** | Seamlessly continue an existing video+audio clip (or bridge two clips) | `--extend clip.mp4\|clip.safetensors[:<frames>][:at=<idx>][:from=<idx>][:no-audio][:soft]` |
 | **Multi-Shot Storyboard (`--shots`)** | Hard cuts across scenes/angles, per-shot refs/RefMods, optional frame chaining | `--shots @/abs/storyboard.json` |
 
 ## Context window mechanics
@@ -113,7 +113,9 @@ tela render \
 
 ### 4. Seamless video+audio clip continuation (`--extend`)
 
-`--extend <clip>[:<frames>][:at=<idx>][:no-audio][:soft]` (repeatable; `off`/`none` clears) locks an existing clip's video and audio at frame `0` via mask-bridge on `5 + 17k` / `39 + 51k` boundaries by default, then generates the remaining frames seamlessly. Use `:<frames>` to cap anchor length, `:at=<idx>` for placement (negative counts from the end, e.g. `:at=-22` to bridge into an ending clip), `:no-audio` to skip source audio, and `:soft` for soft conditioning instead of a hard mask lock (supports arbitrary frame counts, `--canvas`, and `--latent-upscaler`).
+`--extend <clip>[:<frames>][:at=<idx>][:no-audio][:soft]` (repeatable; `off`/`none` clears) locks an existing clip's video and audio at frame `0` via mask-bridge on `5 + 17k` / `39 + 51k` boundaries by default, then generates the remaining frames seamlessly. Use `:<frames>` to cap anchor length, `:at=<idx>` for placement (negative counts from the end, e.g. `:at=-22` to bridge into an ending clip), `:no-audio` to skip source audio, and `:soft` for soft conditioning instead of a hard mask lock (supports arbitrary frame counts, `--canvas`, and `--latent-upscaler`). `:from=<idx>` picks the source start frame (negative counts from the end, e.g. `:from=-39` for the last 39 frames).
+
+Lossless latent chaining: render with `--save-latent` to write `<output>.safetensors` beside the `.mp4`, then pass that file (or a ComfyUI MiniMax H3 package folder) to `--extend`. The latent is copied straight into the locked span, skipping the VAE decode/re-encode round trip. Latent sources cannot be rescaled (the render inherits their size), and `:from` must land on a 17-frame boundary (51 with audio). Keep clips at `39 + 51k` frames (90, 141, 192, 243) so `:from=-39` and `:39:at=-39` both stay audio-aligned, e.g. a seamless loop: `--extend a.safetensors:from=-39 --extend a.safetensors:39:at=-39`.
 
 ```bash
 tela render \

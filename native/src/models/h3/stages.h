@@ -77,6 +77,7 @@ struct GuideClipSpec {
   std::filesystem::path path;
   int max_frames = 0;
   int frame_index = 0;
+  int from_frame = 0;
   bool include_audio = true;
   AnchorMode mode = AnchorMode::mask;
   bool operator==(const GuideClipSpec&) const = default;

@@ -461,10 +461,10 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     } else {
       const std::vector<std::string_view> tokens = parse::split_colon_modifiers(value);
       if (tokens.empty() || tokens[0].empty())
-        fail(key, value, "wanted <path>[:<frames>][:at=<idx>][:no-audio][:soft]");
+        fail(key, value, "wanted <path>[:<frames>][:at=<idx>][:from=<idx>][:no-audio][:soft]");
       engine::GuideClipSpec spec;
       spec.path = parse::path_from_utf8(tokens[0]);
-      bool seen_audio = false, seen_soft = false, seen_frames = false, seen_at = false;
+      bool seen_audio = false, seen_soft = false, seen_frames = false, seen_at = false, seen_from = false;
       for (std::size_t ti = 1; ti < tokens.size(); ++ti) {
         const std::string_view tok = tokens[ti];
         if (tok.empty()) fail(key, value, "empty modifier after ':'");
@@ -485,13 +485,18 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
           if (seen_at) fail(key, value, "duplicate :at=<idx> modifier");
           seen_at = true;
           spec.frame_index = number<int>(key, value, tok.substr(3));
+        } else if (low_tok.starts_with("from=")) {
+          if (seen_from) fail(key, value, "duplicate :from=<idx> modifier");
+          seen_from = true;
+          spec.from_frame = number<int>(key, value, tok.substr(5));
         } else {
           int f = 0;
           const char* end = tok.data() + tok.size();
           const auto [stop, ec] = std::from_chars(tok.data(), end, f);
           if (ec != std::errc{} || stop != end)
             fail(key, value,
-                 "unknown modifier '" + std::string(tok) + "' (expected :<frames>, :at=<idx>, :no-audio, or :soft)");
+                 "unknown modifier '" + std::string(tok) +
+                     "' (expected :<frames>, :at=<idx>, :from=<idx>, :no-audio, or :soft)");
           if (seen_frames) fail(key, value, "duplicate frames modifier");
           if (f <= 0) fail(key, value, "frames must be positive");
           spec.max_frames = f;
