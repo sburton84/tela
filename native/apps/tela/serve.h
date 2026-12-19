@@ -60,9 +60,17 @@ struct RenderResult {
   int height = 0;
   int audio_samples = 0;
   int audio_rate = 0;
+  std::string latent;
+  std::uint64_t seed = 0;
 };
 
-using ProgressFn = std::function<void(int)>;
+struct RenderProgress {
+  int pct = 0;
+  std::string_view phase;
+  int step = 0, steps = 0;
+};
+
+using ProgressFn = std::function<void(const RenderProgress&)>;
 
 struct RenderBackend {
   std::function<RenderResult(const RenderSpec&, const ProgressFn&)> render;

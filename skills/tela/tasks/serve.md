@@ -16,6 +16,7 @@
 | `POST /v1/videos` | async (`202`) | Enqueue video job (JSON or multipart); returns `{"id":"vid_...","status":"queued",...}` |
 | `GET /v1/videos/{id}` | sync | Poll async video job (`queued` \| `in_progress` \| `completed` \| `failed`, `progress` `0..100`) |
 | `GET /v1/videos/{id}/content` | sync | Download completed `video/mp4` |
+| `GET /v1/videos/{id}/latent` | sync | Download the job's `tela_av_latent_v1` `.safetensors` (submit with `"save_latent":"on"`, or an absolute path under `--allow-local-paths`; job JSON reports `latent_path`) |
 | `DELETE /v1/videos/{id}` | sync | Delete job entry and temporary `.mp4` |
 | `POST /render` *(deprecated)* | sync | Legacy compatibility shim (`prompt` + `out` path) |
 

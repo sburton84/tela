@@ -616,6 +616,66 @@ void write_metadata_sidecar(const fs::path& output_path, const RenderSpec& spec)
   }
 }
 
+std::optional<fs::path> parse_save_latent(std::string_view value, std::string_view param) {
+  const std::string low = ascii_lower(parse::trim(value));
+  if (low == "on" || low == "true" || low == "1") return fs::path{};
+  if (low.empty() || low == "off" || low == "none" || low == "false" || low == "0") return std::nullopt;
+  fs::path path = parse::path_from_utf8(value);
+  if (ascii_lower(parse::utf8_from_path(path.extension())) != ".safetensors")
+    throw BadRequest("'" + std::string(param) + "' wants on, off, or a <path.safetensors>, got '" + std::string(value) + "'",
+                     std::string(param), 400, "invalid_value");
+  return path;
+}
+
+void validate_save_latent(const RenderSpec& spec) {
+  if (!spec.save_latent) return;
+  const std::string up = ascii_lower(find_option_value(spec.options, "upscaler"));
+  if (!up.empty() && up != "off" && up != "none")
+    throw BadRequest("save-latent cannot be combined with upscaler (the latent would not match the upscaled video)",
+                     "save_latent", 400, "invalid_value");
+}
+
+void write_latent_output(const tela_engine* eng, const tela_outputs& out, const tela_output_spec& spec,
+                         const fs::path& dst, std::string_view metadata_json) {
+  if (!out.latent || out.latent_floats == 0 || spec.latent_c <= 0 || spec.latent_t <= 0 || spec.latent_h <= 0 ||
+      spec.latent_w <= 0)
+    throw std::runtime_error("render produced no latent tensor for " + parse::utf8_from_path(dst));
+  std::vector<std::pair<std::string, TensorView>> tensors;
+  tensors.emplace_back(
+      "video", TensorView{Dtype::f32, {spec.latent_c, spec.latent_t, spec.latent_h, spec.latent_w},
+                          reinterpret_cast<const std::byte*>(out.latent), out.latent_floats * sizeof(float)});
+  const float* audio_data = nullptr;
+  std::size_t audio_floats = 0;
+  int audio_shape[4]{};
+  int audio_ndim = 0;
+  if (tela_get_audio_latent(eng, &audio_data, &audio_floats, audio_shape, &audio_ndim) == 0 && audio_data != nullptr &&
+      audio_floats > 0 && audio_ndim > 0) {
+    std::vector<std::int64_t> ashape(audio_shape, audio_shape + audio_ndim);
+    tensors.emplace_back("audio", TensorView{Dtype::f32, std::move(ashape),
+                                             reinterpret_cast<const std::byte*>(audio_data),
+                                             audio_floats * sizeof(float)});
+  }
+  std::vector<std::pair<std::string, std::string>> meta = {{"format", "tela_av_latent_v1"}};
+  if (spec.family && *spec.family) meta.emplace_back("family", spec.family);
+  if (!metadata_json.empty()) meta.emplace_back("tela", std::string(metadata_json));
+  write_safetensors(dst, tensors, meta);
+}
+
+fs::path save_latent_beside(const tela_engine* eng, const tela_outputs& out, const tela_output_spec& spec,
+                            const fs::path& media, const fs::path& target, const output_name::Fields& fields,
+                            std::string_view metadata_json) {
+  fs::path want = target;
+  if (want.empty()) {
+    want = media;
+    want.replace_extension(".safetensors");
+  }
+  output_name::ReservedPath reserved =
+      output_name::reserve({want, {}, {}, false, output_name::overwrite_enabled()}, fields);
+  write_latent_output(eng, out, spec, reserved.path(), metadata_json);
+  reserved.commit();
+  return reserved.path().lexically_normal();
+}
+
 std::vector<tela_picture> make_sheet_views(const std::vector<engine::Picture>& sheets, const std::vector<SheetRef>& refs) {
   std::vector<tela_picture> views;
   views.reserve(sheets.size());
@@ -876,6 +936,17 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
   }
   if (key == "ref" || key == "refs") {
     spec.refs.push_back(trusted_upload_path ? std::string(value) : res.resolve_media(param, value));
+    return;
+  }
+  if (key == "save-latent") {
+    spec.save_latent = parse_save_latent(value, param);
+    if (policy == SpecPolicy::http_upload && spec.save_latent && !spec.save_latent->empty()) {
+      if (!res.allow_local_paths)
+        throw BadRequest("'" + param + "' paths need tela serve --allow-local-paths; pass 'on' and download "
+                         "GET /v1/videos/{id}/latent instead", param, 400, "invalid_value");
+      if (!spec.save_latent->is_absolute())
+        throw BadRequest("'" + param + "' path must be absolute", param, 400, "invalid_value");
+    }
     return;
   }
 

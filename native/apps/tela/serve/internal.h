@@ -31,10 +31,12 @@ using Clock = std::chrono::steady_clock;
 struct ArtifactFile {
   std::filesystem::path path;
   std::uint64_t bytes = 0;
+  bool owned = true;
   ArtifactFile() = default;
-  explicit ArtifactFile(std::filesystem::path p, std::uint64_t sz = 0) : path(std::move(p)), bytes(sz) {}
+  explicit ArtifactFile(std::filesystem::path p, std::uint64_t sz = 0, bool owns = true)
+      : path(std::move(p)), bytes(sz), owned(owns) {}
   ~ArtifactFile() noexcept {
-    if (!path.empty()) {
+    if (owned && !path.empty()) {
       std::error_code ec;
       std::filesystem::remove(path, ec);
     }
@@ -50,8 +52,9 @@ struct ImageArtifact {
 
 enum class VideoJobStatus : std::uint8_t { queued, in_progress, completed, failed };
 enum class DeleteResult : std::uint8_t { ok, not_found, conflict };
+enum class VideoArtifact : std::uint8_t { video, latent };
 struct ArtifactLookup {
-  enum class Status : std::uint8_t { ok, not_found, not_ready, failed } status = Status::not_found;
+  enum class Status : std::uint8_t { ok, not_found, not_ready, failed, absent } status = Status::not_found;
   std::shared_ptr<ArtifactFile> file;
 };
 struct RemixSource {
@@ -67,6 +70,8 @@ struct VideoRecord {
   double fps = double(k_default_video_fps);
   VideoJobStatus status = VideoJobStatus::queued;
   int progress = 0;
+  std::string phase;
+  int step = 0, steps = 0;
   std::uint64_t version = 0;
   std::int64_t created_at = 0;
   std::optional<std::int64_t> completed_at, expires_at;
@@ -75,7 +80,7 @@ struct VideoRecord {
   bool has_started = false, has_ended = false, cancelled = false;
   RenderSpec spec;
   std::optional<RenderResult> result;
-  std::shared_ptr<ArtifactFile> artifact;
+  std::shared_ptr<ArtifactFile> artifact, latent;
   std::filesystem::path output_path;
   ScopedTempFiles temp_inputs;
 };
@@ -135,7 +140,7 @@ struct ServerCore {
   std::optional<nlohmann::json> enqueue_video(const std::shared_ptr<VideoRecord>& rec);
   std::vector<nlohmann::json> list_videos(bool asc);
   std::optional<nlohmann::json> get_video_json(const std::string& id);
-  ArtifactLookup get_video_artifact(const std::string& id);
+  ArtifactLookup get_video_artifact(const std::string& id, VideoArtifact kind = VideoArtifact::video);
   RemixSource get_video_remix_source(const std::string& id);
   DeleteResult delete_video(const std::string& id);
   void handle_video_events(httplib::Response& res, std::string_view id);

@@ -12,6 +12,7 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <barrier>
 #include <chrono>
@@ -624,7 +625,7 @@ void test_openai_videos_contract() {
         throw std::runtime_error("simulated GPU failure");
       }
     }
-    if (on_progress) on_progress(40);
+    if (on_progress) on_progress({.pct = 40});
     if (spec.prompt == "hold-job") {
       std::unique_lock<std::mutex> lk(gate_mu);
       entered = true;
@@ -1233,6 +1234,188 @@ void test_spectral_http_policy() {
   }
 }
 
+void test_save_latent_spec_field() {
+  const TempDir tmp("tela_save_latent_field");
+  const fs::path abs_latent = tmp.dir / "take-01" / "out.safetensors";
+  const cli::MediaResolver remote{cli::SpecPolicy::http_upload, tmp.dir, nullptr, nullptr, false};
+  const cli::MediaResolver local{cli::SpecPolicy::http_upload, tmp.dir, nullptr, nullptr, true};
+  const auto rejects = [](const cli::MediaResolver& res, std::string_view value) {
+    cli::RenderSpec spec;
+    try {
+      cli::apply_spec_field(spec, "save_latent", value, cli::SpecPolicy::http_upload, nullptr, &res);
+    } catch (const cli::BadRequest& e) {
+      return e.status == 400 && e.param == "save_latent";
+    }
+    return false;
+  };
+
+  cli::RenderSpec spec;
+  for (const char* on : {"on", "true", "1", "ON"}) {
+    spec.save_latent.reset();
+    cli::apply_spec_field(spec, "save_latent", on, cli::SpecPolicy::http_upload, nullptr, &remote);
+    require(spec.save_latent && spec.save_latent->empty(), std::string("save_latent=") + on + " saves beside the output");
+  }
+  for (const char* off : {"off", "none", "false", "0", ""}) {
+    spec.save_latent = fs::path{};
+    cli::apply_spec_field(spec, "save-latent", off, cli::SpecPolicy::http_upload, nullptr, &remote);
+    require(!spec.save_latent, std::string("save_latent='") + off + "' clears the request");
+  }
+  require(rejects(remote, parse::utf8_from_path(abs_latent)), "save_latent paths need --allow-local-paths");
+  require(rejects(local, "take-01/out.safetensors"), "save_latent paths must be absolute over HTTP");
+  require(rejects(local, parse::utf8_from_path(tmp.dir / "out.mp4")), "save_latent paths must end in .safetensors");
+  cli::apply_spec_field(spec, "save_latent", parse::utf8_from_path(abs_latent), cli::SpecPolicy::http_upload, nullptr,
+                        &local);
+  require(spec.save_latent && *spec.save_latent == abs_latent, "absolute save_latent path survives with local paths");
+  cli::apply_spec_field(spec, "save-latent", "rel/out.safetensors", cli::SpecPolicy::local_fs);
+  require(spec.save_latent && *spec.save_latent == fs::path("rel/out.safetensors"),
+          "local_fs specs keep relative save_latent paths");
+  require(!cli::spec_to_json(spec).contains("save_latent"), "save_latent is an output directive, never embedded metadata");
+
+  spec.options = {"upscaler=seedvr2"};
+  bool upscaler_rejected = false;
+  try { cli::validate_save_latent(spec); }
+  catch (const cli::BadRequest& e) { upscaler_rejected = std::string(e.what()).find("upscaler") != std::string::npos; }
+  require(upscaler_rejected, "save_latent rejects an active upscaler");
+  spec.options = {"upscaler=off"};
+  cli::validate_save_latent(spec);
+}
+
+void test_video_save_latent() {
+  TempDir tmp("serve_save_latent");
+  std::mutex mu;
+  std::vector<cli::RenderSpec> rendered;
+  const std::string fake_latent = "LATENT";
+
+  const auto make_backend = [&](bool allow_local_paths) {
+    cli::RenderBackend backend;
+    backend.default_model = "h3-test";
+    backend.work_dir = tmp.dir / (allow_local_paths ? "work_local" : "work");
+    backend.allow_local_paths = allow_local_paths;
+    backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn& on_progress) -> cli::RenderResult {
+      { std::lock_guard<std::mutex> lk(mu); rendered.push_back(spec); }
+      if (on_progress) on_progress({.pct = 50, .phase = "sample", .step = 3, .steps = 8});
+      write_bytes(spec.out, "MP4");
+      cli::RenderResult rr{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 4, 64, 64, 0, 0};
+      rr.seed = spec.seed;
+      if (spec.save_latent) {
+        fs::path dst = spec.save_latent->empty() ? fs::path(spec.out).replace_extension(".safetensors") : *spec.save_latent;
+        if (fs::exists(dst)) dst.replace_filename(dst.stem().string() + "_0001.safetensors");
+        write_bytes(dst, fake_latent);
+        rr.latent = parse::utf8_from_path(dst);
+      }
+      return rr;
+    };
+    return backend;
+  };
+  const auto wait_done = [](httplib::Client& c, const std::string& id) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    nlohmann::json last;
+    while (std::chrono::steady_clock::now() < deadline) {
+      const auto g = c.Get("/v1/videos/" + id);
+      require(g && g->status == 200, "GET /v1/videos/{id} 200");
+      last = nlohmann::json::parse(g->body);
+      if (last["status"] == "completed" || last["status"] == "failed") return last;
+      std::this_thread::yield();
+    }
+    return last;
+  };
+
+  {
+    cli::HttpServer server(make_backend(false), "127.0.0.1", 0, 8);
+    server.start();
+    httplib::Client c("127.0.0.1", server.port());
+
+    const auto post = c.Post("/v1/videos", R"({"prompt":"keep latent","frames":4,"save_latent":true})", "application/json");
+    require(post && post->status == 202, "save_latent=true video job queues");
+    const nlohmann::json queued = nlohmann::json::parse(post->body);
+    require(queued["save_latent"] == true && queued["latent_path"].is_null(), "queued job reports save_latent and null latent_path");
+    require(queued["seed"].is_number_unsigned() && queued["seed"].get<std::uint64_t>() != 0,
+            "omitted seed is resolved before queueing so the client can record it");
+    require(queued["phase"].is_null(), "queued job has no phase yet");
+    const std::string id = queued["id"].get<std::string>();
+
+    const nlohmann::json done = wait_done(c, id);
+    require(done["status"] == "completed", "save_latent job completes");
+    require(done["seed"] == queued["seed"], "completed job reports the seed the render used");
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      require(!rendered.empty() && rendered.back().seed == queued["seed"].get<std::uint64_t>(),
+              "backend renders with the reported seed");
+    }
+    require(done["phase"] == "sample" && done["step"] == 3 && done["steps"] == 8,
+            "job JSON relays phase/step/steps from render progress: " + done.dump());
+    require(done["latent_path"].is_string(), "completed job reports latent_path: " + done.dump());
+    const fs::path latent = parse::path_from_utf8(done["latent_path"].get<std::string>());
+    require(latent.parent_path() == tmp.dir / "work" && latent.filename() == fs::path(id + ".safetensors"),
+            "save_latent=on writes <id>.safetensors in the work dir");
+    const auto dl = c.Get("/v1/videos/" + id + "/latent");
+    require(dl && dl->status == 200 && dl->body == fake_latent, "GET /latent streams the latent bytes");
+    require(dl->get_header_value("Content-Disposition").find(id + ".safetensors") != std::string::npos,
+            "GET /latent names the download <id>.safetensors");
+    const auto del = c.Delete("/v1/videos/" + id);
+    require(del && del->status == 200 && !fs::exists(latent), "DELETE removes a server-owned latent");
+
+    const auto plain = c.Post("/v1/videos", R"({"prompt":"no latent","frames":4,"seed":77})", "application/json");
+    require(plain && plain->status == 202, "plain video job queues");
+    const std::string plain_id = nlohmann::json::parse(plain->body)["id"].get<std::string>();
+    const nlohmann::json plain_done = wait_done(c, plain_id);
+    require(plain_done["seed"] == 77 && plain_done["save_latent"] == false && plain_done["latent_path"].is_null(),
+            "plain job keeps explicit seed and reports no latent");
+    const auto none = c.Get("/v1/videos/" + plain_id + "/latent");
+    require(none && none->status == 404 && none->body.find("save_latent") != std::string::npos,
+            "GET /latent without save_latent is a 404 that names the option");
+    const auto missing = c.Get("/v1/videos/vid_missing/latent");
+    require(missing && missing->status == 404, "GET /latent on unknown job is 404");
+    const auto bad_method = c.Post("/v1/videos/" + plain_id + "/latent", "{}", "application/json");
+    require(bad_method && bad_method->status == 405 && bad_method->get_header_value("Allow") == "GET",
+            "POST /latent is 405 with Allow: GET");
+
+    const std::string abs_req =
+        nlohmann::json{{"prompt", "x"}, {"frames", 4}, {"options", {"save_latent=" + parse::utf8_from_path(tmp.dir / "a.safetensors")}}}.dump();
+    const auto denied = c.Post("/v1/videos", abs_req, "application/json");
+    require(denied && denied->status == 400 && denied->body.find("allow-local-paths") != std::string::npos,
+            "save_latent paths over HTTP need --allow-local-paths");
+    const auto image = c.Post("/v1/images/generations", R"({"prompt":"still","save_latent":"on"})", "application/json");
+    require(image && image->status == 400 && image->body.find("video jobs") != std::string::npos,
+            "image endpoints reject save_latent");
+    server.stop();
+  }
+
+  {
+    cli::HttpServer server(make_backend(true), "127.0.0.1", 0, 8);
+    server.start();
+    httplib::Client c("127.0.0.1", server.port());
+    const fs::path take = tmp.dir / "project" / "c001" / "take-01" / "out.safetensors";
+    const fs::path source = tmp.dir / "project" / "c000" / "out.safetensors";
+    write_bytes(source, fake_latent);
+    const std::string extend = parse::utf8_from_path(source) + ":39:from=-39";
+    const std::string body = nlohmann::json{{"prompt", "continue"}, {"frames", 141},
+                                            {"options", {"save_latent=" + parse::utf8_from_path(take), "extend=" + extend}}}.dump();
+    std::string first_id;
+    for (int i = 0; i < 2; ++i) {
+      const auto post = c.Post("/v1/videos", body, "application/json");
+      require(post && post->status == 202, "local save_latent path + latent extend queues: " + (post ? post->body : ""));
+      const std::string id = nlohmann::json::parse(post->body)["id"].get<std::string>();
+      const nlohmann::json done = wait_done(c, id);
+      require(done["status"] == "completed" && done["latent_path"].is_string(), "local-path latent job completes");
+      const fs::path got = parse::path_from_utf8(done["latent_path"].get<std::string>());
+      require(i == 0 ? got == take : got != take, "explicit save_latent path is reported and never overwritten");
+      const auto dl = c.Get("/v1/videos/" + id + "/latent");
+      require(dl && dl->status == 200 && dl->body == fake_latent, "GET /latent streams a client-path latent");
+      if (i == 0) first_id = id;
+    }
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      const auto& opts = rendered.back().options;
+      require(std::find(opts.begin(), opts.end(), "extend=" + extend) != opts.end(),
+              "extend=<local latent>:39:from=-39 reaches the render verbatim");
+    }
+    const auto del = c.Delete("/v1/videos/" + first_id);
+    require(del && del->status == 200 && fs::exists(take), "DELETE keeps a client-owned latent path");
+    server.stop();
+  }
+}
+
 void test_extend_media_modifiers() {
   const TempDir tmp("tela_extend_modifiers");
   cli::ScopedTempFiles temps;
@@ -1500,7 +1683,7 @@ void test_torture_abrupt_sse_disconnects() {
   backend.default_model = "h3-test";
   backend.work_dir = tmp.dir / "work";
   backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn& on_progress) -> cli::RenderResult {
-    if (on_progress) on_progress(25);
+    if (on_progress) on_progress({.pct = 25});
     {
       std::unique_lock<std::mutex> lk(mu);
       entered = true;
@@ -1580,7 +1763,7 @@ void test_torture_stop_with_active_sse_and_queued_jobs() {
       std::lock_guard<std::mutex> lk(mu);
       started_prompts.push_back(spec.prompt);
     }
-    if (on_progress) on_progress(10);
+    if (on_progress) on_progress({.pct = 10});
     {
       std::unique_lock<std::mutex> lk(mu);
       entered = true;
@@ -2383,6 +2566,8 @@ int main() {
     test_canvas_upload_suffix();
     test_extend_media_modifiers();
     test_lora_http_option_policy();
+    test_save_latent_spec_field();
+    test_video_save_latent();
     test_canvas_upload_preflight();
     test_option_schema_completeness();
     test_openai_error_envelope_and_wire_http();

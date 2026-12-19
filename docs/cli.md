@@ -914,10 +914,11 @@ tela quantize --format int4 --in base_int8.safetensors \
 | `GET /v1/videos` | sync | Paginated list of video jobs (`limit` `1..100`, `after`, `order` `asc`/`desc`) |
 | `POST /v1/videos` | async (`202`) | Enqueue video render job (JSON or multipart); accepts `input_reference`, structured `refs[]`, media upload options, and top-level `mask`/`inpaint_mask` + modifiers; returns `{"id":"vid_...","object":"video","status":"queued",...}` |
 | `POST /v1/videos/{id}/remix` | async (`202`) | Remix a completed video job (`prompt` plus optional geometry/duration/model overrides); attaches the source MP4 and sets `remixed_from_video_id` |
-| `GET /v1/videos/{id}` | sync | Poll async video job `status`, live `progress` (`0..100`), `prompt`, `elapsed_s`, and `error` (emits `openai-poll-after-ms: 1000` while active) |
+| `GET /v1/videos/{id}` | sync | Poll async video job `status`, live `progress` (`0..100`), `phase` (`starting`/`encode`/`sample`/`decode`/`save`), `step`/`steps`, resolved `seed`, `save_latent`, `latent_path`, `prompt`, `elapsed_s`, and `error` (emits `openai-poll-after-ms: 1000` while active) |
 | `GET /v1/videos/{id}/events` | SSE | Live Server-Sent Events progress stream (`event: progress`, `completed`, `failed`) |
 | `GET /v1/videos/{id}/content` | sync | Stream completed `video/mp4` bytes (`400 video_failed` if failed, `409` with `x-should-retry: false` while still running) |
-| `DELETE /v1/videos/{id}` | sync | Remove a completed, failed, or queued video job and delete its temporary MP4 |
+| `GET /v1/videos/{id}/latent` | sync | Stream the job's saved `tela_av_latent_v1` `.safetensors` (job must be submitted with `save_latent`; `404` otherwise, same `400`/`409` rules as `/content`) |
+| `DELETE /v1/videos/{id}` | sync | Remove a completed, failed, or queued video job and delete its temporary MP4 (and its `save_latent=on` latent; client-chosen `save_latent` paths are kept) |
 | `POST /render` *(deprecated)* | sync | 1-release compatibility shim forwarding into the same handler (`Deprecation: true` header) |
 
 ```bash
@@ -947,10 +948,18 @@ curl -s "http://127.0.0.1:8765/v1/videos/$JOB_ID"
 curl -s "http://127.0.0.1:8765/v1/videos/$JOB_ID/content" -o out.mp4
 curl -s -X DELETE "http://127.0.0.1:8765/v1/videos/$JOB_ID"
 
+# Latent continuation over HTTP (see 9c): save the latent, then lock its last 39 frames into the next job.
+# save_latent=on keeps it in the work dir (download via /latent); an absolute path needs --allow-local-paths.
+A=$(curl -s -X POST http://127.0.0.1:8765/v1/videos -H "Content-Type: application/json" \
+  -d '{"prompt":"She walks through the rain...","frames":243,"save_latent":"on"}' | jq -r .id)
+curl -s "http://127.0.0.1:8765/v1/videos/$A/latent" -o a.safetensors
+curl -s -X POST http://127.0.0.1:8765/v1/videos -H "Content-Type: application/json" \
+  -d '{"prompt":"She stops under an awning...","frames":243,"options":["save_latent=/abs/takes/b.safetensors","extend=/abs/a.safetensors:from=-39"]}'
+
 curl -s -X POST http://127.0.0.1:8765/free
 ```
 
-`tela serve` accepts `--crf <0..51>`, `--pix-fmt <yuv420p|yuv444p>`, `--video-codec <libx264|h264_nvenc|auto>`, and `--video-preset <preset>` as server-wide `.mp4` defaults (falling back to `$TELA_CRF` / `16`, `yuv420p`, `$TELA_VIDEO_CODEC` / `libx264`, and `$TELA_VIDEO_PRESET`), overridable per request via JSON `"crf"`, `"pix_fmt"`, `"video_codec"`, and `"video_preset"`. A thin zero-dependency ComfyUI custom node pack talking to `/v1/*` lives in [`comfyui/`](../comfyui/README.md). `--port <n>` is shorthand for `--listen 127.0.0.1:<n>` and rejects values outside `1..65535`.
+`tela serve` accepts `--crf <0..51>`, `--pix-fmt <yuv420p|yuv444p>`, `--video-codec <libx264|h264_nvenc|auto>`, and `--video-preset <preset>` as server-wide `.mp4` defaults (falling back to `$TELA_CRF` / `16`, `yuv420p`, `$TELA_VIDEO_CODEC` / `libx264`, and `$TELA_VIDEO_PRESET`), overridable per request via JSON `"crf"`, `"pix_fmt"`, `"video_codec"`, and `"video_preset"`. Video jobs also accept `"save_latent"` (top-level, in `"options"`, or as a multipart field): `on` writes `<id>.safetensors` beside the job's MP4 in the work dir (served by `GET /v1/videos/{id}/latent`, deleted with the job), and an absolute `<path.safetensors>` (needs `--allow-local-paths`) writes there with the same no-overwrite reservation as the CLI; the job JSON reports the final `latent_path`. Image endpoints and `upscaler` jobs reject it. An omitted or `0` seed is resolved at enqueue time and echoed as `seed`. A thin zero-dependency ComfyUI custom node pack talking to `/v1/*` lives in [`comfyui/`](../comfyui/README.md). `--port <n>` is shorthand for `--listen 127.0.0.1:<n>` and rejects values outside `1..65535`.
 
 ### Server Flags
 
@@ -1121,7 +1130,7 @@ python3 tools/calibrate_plato_key.py \
 | `--prompt <text\|@file>` | required | Positive prompt string or `@path/to/prompt.txt` |
 | `--prompt-neg <text\|@file>` | empty | Negative prompt, used when `--cfg > 1.0` |
 | `-o <path>` | auto in `$TELA_OUTPUT_DIR` | Output `.mp4`, `.png`, `.jpg`, `.webp`, or directory |
-| `--save-latent [on\|off\|<path>]` | off | Also write the render's video + audio latent (`tela_av_latent_v1` `.safetensors`) beside the media output (bare flag) or at `<path>`; never overwrites unless `TELA_OVERWRITE=1`. Not with `--upscaler`, `--shots`, `--request`, or `-o x.safetensors` |
+| `--save-latent [on\|off\|<path>]` | off | Also write the render's video + audio latent (`tela_av_latent_v1` `.safetensors`) beside the media output (bare flag) or at `<path>`; never overwrites unless `TELA_OVERWRITE=1`. Not with `--upscaler`, `--shots`, `--request`, or `-o x.safetensors`. `tela serve` video jobs take it as `save_latent` |
 | `--name <template>` | `$TELA_OUTPUT_NAME` | Filename template when `-o` is omitted or a directory (supports `%date:...%`, `%time:...%`, `%counter%`, `%prompt%`, `%guide%`, `%ref%`, `%seed%`, `%model%`, `%quant%`, `%w%`, `%h%`, `%frames%`, and `/` subfolders) |
 | `--metadata <mode>` | `embed` | Render metadata export for `tela render`: `embed` (default: writes PNG `tEXt` chunk `tela`, MP4/image ffmpeg `comment` tag, or `.safetensors` header `tela` key with replayable `RenderSpec` JSON + `tela_version`), `sidecar` (atomically writes `<out>.json` beside the output), or `none` (clean output with no metadata for social uploads) |
 | `--from <path>` | off | Load a saved `RenderSpec` from an embedded `.png`, `.mp4`/`.mov`/`.mkv`/`.jpg`/`.webp`, `.safetensors`, or `.json` sidecar to recreate 1:1; any explicit CLI flags override the loaded fields (never overwrites the source file unless `-o` is given) |

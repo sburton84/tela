@@ -59,6 +59,7 @@ struct RenderSpec {
   engine::VideoEncodeOptions video_encode{};
   VideoEncodeFlags video_flags{};
   int output_compression = -1;
+  std::optional<std::filesystem::path> save_latent;
 };
 
 struct SizeSpec { bool is_wh = false; double mp = 0.0; std::string mp_text; int w = 0, h = 0; };
@@ -196,6 +197,14 @@ void write_output_media(const tela_outputs& outputs, const std::filesystem::path
 MetadataMode parse_metadata_mode(std::string_view raw);
 std::filesystem::path metadata_sidecar_path(const std::filesystem::path& output_path);
 void write_metadata_sidecar(const std::filesystem::path& output_path, const RenderSpec& spec);
+namespace output_name { struct Fields; }
+std::optional<std::filesystem::path> parse_save_latent(std::string_view value, std::string_view param = "save-latent");
+void validate_save_latent(const RenderSpec& spec);
+void write_latent_output(const tela_engine* eng, const tela_outputs& out, const tela_output_spec& spec,
+                         const std::filesystem::path& dst, std::string_view metadata_json = {});
+std::filesystem::path save_latent_beside(const tela_engine* eng, const tela_outputs& out, const tela_output_spec& spec,
+                                         const std::filesystem::path& media, const std::filesystem::path& target,
+                                         const output_name::Fields& fields, std::string_view metadata_json);
 
 std::vector<tela_picture> make_sheet_views(const std::vector<engine::Picture>& sheets, const std::vector<SheetRef>& refs);
 std::vector<tela_video> make_guide_views(const std::vector<engine::Clip>& clips, const std::vector<GuideRef>& refs);

@@ -666,14 +666,14 @@ cli::RenderBackend make_stub_backend(const fs::path& root_dir, StubBackendState&
   backend.render = [&](const cli::RenderSpec& job, const cli::ProgressFn& on_progress) -> cli::RenderResult {
     const int id = st.render_calls.fetch_add(1, std::memory_order_relaxed);
     if (job.frames > 1) {
-      if (on_progress) on_progress(25);
+      if (on_progress) on_progress({.pct = 25});
       if (job.prompt == "hold me") {
         std::unique_lock<std::mutex> lk(st.gate_mu);
         st.video_started = true;
         st.gate_cv.notify_all();
         st.gate_cv.wait(lk, [&] { return !st.hold_video; });
       }
-      if (on_progress) on_progress(80);
+      if (on_progress) on_progress({.pct = 80});
     }
     const std::string payload = "TELA_TSAN_MEDIA_" + std::to_string(id);
     std::vector<std::byte> bytes(payload.size());

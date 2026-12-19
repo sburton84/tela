@@ -65,6 +65,11 @@ nlohmann::json format_video_job(const VideoRecord& rec, bool force_cancelled = f
       {"elapsed_s", std::round(elapsed * 1000.0) / 1000.0},
       {"size", size_str},
       {"frames", frames}, {"seconds", format_seconds_str(sec_val)},
+      {"seed", rec.result ? rec.result->seed : rec.spec.seed},
+      {"phase", rec.phase.empty() ? nlohmann::json(nullptr) : nlohmann::json(rec.phase)},
+      {"step", rec.step}, {"steps", rec.steps},
+      {"save_latent", rec.spec.save_latent.has_value()},
+      {"latent_path", rec.latent ? nlohmann::json(parse::utf8_from_path(rec.latent->path)) : nlohmann::json(nullptr)},
       {"error", err_json},
   };
   if (rec.result) {
@@ -101,7 +106,9 @@ void reap_expired_locked(ServerCore& core) {
     const std::uint64_t cap = static_cast<std::uint64_t>(core.backend.max_work_mb) << 20;
     auto total_bytes = [&] {
       std::uint64_t sum = 0;
-      for (const auto& [_, rec] : core.jobs) if (rec->artifact) sum += rec->artifact->bytes;
+      for (const auto& [_, rec] : core.jobs)
+        for (const auto* art : {rec->artifact.get(), rec->latent.get()})
+          if (art && art->owned) sum += art->bytes;
       return sum;
     };
     while (total_bytes() > cap && evict_one_finished_locked(core)) {}
@@ -159,15 +166,17 @@ std::optional<nlohmann::json> serve_detail::ServerCore::get_video_json(const std
   return format_video_job(*it->second);
 }
 
-ArtifactLookup serve_detail::ServerCore::get_video_artifact(const std::string& id) {
+ArtifactLookup serve_detail::ServerCore::get_video_artifact(const std::string& id, serve_detail::VideoArtifact kind) {
   std::lock_guard<std::mutex> lk(jobs_mu);
   reap_expired_locked(*this);
   const auto it = jobs.find(id);
   if (it == jobs.end()) return {ArtifactLookup::Status::not_found, nullptr};
-  if (it->second->status == VideoJobStatus::failed) return {ArtifactLookup::Status::failed, nullptr};
-  if (it->second->status != VideoJobStatus::completed || !it->second->artifact)
-    return {ArtifactLookup::Status::not_ready, nullptr};
-  return {ArtifactLookup::Status::ok, it->second->artifact};
+  const VideoRecord& rec = *it->second;
+  if (rec.status == VideoJobStatus::failed) return {ArtifactLookup::Status::failed, nullptr};
+  if (kind == serve_detail::VideoArtifact::latent && !rec.spec.save_latent) return {ArtifactLookup::Status::absent, nullptr};
+  if (rec.status != VideoJobStatus::completed || !rec.artifact) return {ArtifactLookup::Status::not_ready, nullptr};
+  if (kind == serve_detail::VideoArtifact::video) return {ArtifactLookup::Status::ok, rec.artifact};
+  return {rec.latent ? ArtifactLookup::Status::ok : ArtifactLookup::Status::absent, rec.latent};
 }
 
 RemixSource serve_detail::ServerCore::get_video_remix_source(const std::string& id) {
@@ -284,16 +293,25 @@ void serve_detail::ServerCore::run_video_worker() {
       const auto it = jobs.find(id);
       if (it == jobs.end()) continue;
       rec = it->second;
-      rec->status = VideoJobStatus::in_progress, rec->progress = 1, ++rec->version;
+      rec->status = VideoJobStatus::in_progress, rec->progress = 1, rec->phase = "starting", ++rec->version;
       rec->started_tp = Clock::now(), rec->has_started = true;
     }
     events_cv.notify_all();
 
-    const ProgressFn on_progress = [this, rec](int pct) {
-      { std::lock_guard<std::mutex> lk(jobs_mu); if (rec->status == VideoJobStatus::in_progress) { rec->progress = std::clamp(pct, 1, 99); ++rec->version; } }
+    const ProgressFn on_progress = [this, rec](const RenderProgress& p) {
+      {
+        std::lock_guard<std::mutex> lk(jobs_mu);
+        if (rec->status == VideoJobStatus::in_progress) {
+          rec->progress = std::clamp(p.pct, 1, 99);
+          if (!p.phase.empty()) rec->phase = std::string(p.phase);
+          rec->step = p.step, rec->steps = p.steps;
+          ++rec->version;
+        }
+      }
       events_cv.notify_all();
     };
-    auto finish = [&](std::optional<RenderResult> res, std::shared_ptr<ArtifactFile> art, std::optional<std::string> err) {
+    auto finish = [&](std::optional<RenderResult> res, std::shared_ptr<ArtifactFile> art,
+                      std::shared_ptr<ArtifactFile> latent, std::optional<std::string> err) {
       bool remove_output = false;
       {
         std::lock_guard<std::mutex> lk(jobs_mu);
@@ -303,14 +321,18 @@ void serve_detail::ServerCore::run_video_worker() {
           rec->error = err ? std::move(*err) : std::string("cancelled");
           remove_output = true;
         } else {
-          rec->artifact = std::move(art), rec->result = std::move(res);
+          rec->artifact = std::move(art), rec->latent = std::move(latent), rec->result = std::move(res);
           rec->status = VideoJobStatus::completed, rec->progress = 100;
           rec->completed_at = now;
         }
         if (backend.job_ttl_s > 0) rec->expires_at = now + backend.job_ttl_s;
         rec->ended_tp = Clock::now(), rec->has_ended = true, ++rec->version;
       }
-      if (remove_output) { std::error_code ec; fs::remove(rec->output_path, ec); }
+      if (remove_output) {
+        std::error_code ec;
+        fs::remove(rec->output_path, ec);
+        if (latent) fs::remove(latent->path, ec);
+      }
       events_cv.notify_all();
     };
     auto log_job_error = [&](std::string_view job_id, std::string_view msg) {
@@ -330,13 +352,21 @@ void serve_detail::ServerCore::run_video_worker() {
       renders.fetch_add(1, std::memory_order_relaxed);
       std::error_code sz_ec;
       const std::uint64_t sz = fs::file_size(rec->output_path, sz_ec);
-      finish(std::move(res), std::make_shared<ArtifactFile>(rec->output_path, sz_ec ? 0ull : sz), std::nullopt);
+      auto art = std::make_shared<ArtifactFile>(rec->output_path, sz_ec ? 0ull : sz);
+      std::shared_ptr<ArtifactFile> latent;
+      if (!res.latent.empty()) {
+        const fs::path latent_path = parse::path_from_utf8(res.latent);
+        const std::uint64_t latent_sz = fs::file_size(latent_path, sz_ec);
+        const bool server_owned = !rec->spec.save_latent || rec->spec.save_latent->empty();
+        latent = std::make_shared<ArtifactFile>(latent_path, sz_ec ? 0ull : latent_sz, server_owned);
+      }
+      finish(std::move(res), std::move(art), std::move(latent), std::nullopt);
     } catch (const std::exception& e) {
       log_job_error(rec->id, e.what());
-      finish(std::nullopt, nullptr, e.what());
+      finish(std::nullopt, nullptr, nullptr, e.what());
     } catch (...) {
       log_job_error(rec->id, "unknown render error");
-      finish(std::nullopt, nullptr, std::string("unknown render error"));
+      finish(std::nullopt, nullptr, nullptr, std::string("unknown render error"));
     }
     rec->temp_inputs.clear();
   }

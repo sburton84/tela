@@ -826,6 +826,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
     throw BadRequest("'output_format' must be png, jpeg, or webp", "output_format");
   if (!dub_source_video(parsed.spec.options).empty())
     throw BadRequest("--dub requires a video endpoint", "dub");
+  if (parsed.spec.save_latent) throw BadRequest("'save_latent' is only supported on video jobs", "save_latent");
 
   wire_mask(s, parsed.spec, parsed.mask_path, temps, parsed.family, parsed.mask_suffix, is_edit);
   parsed.spec.frames = 1;
@@ -1013,6 +1014,8 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
     rec->spec.frames = std::max(1, int(std::nearbyint(*rec->spec.seconds * fps)));
   validate_spec_geometry(rec->spec);
   preflight_validate_spec(rec->spec, parsed.family, parsed.mspec);
+  validate_save_latent(rec->spec);
+  if (rec->spec.seed == 0) rec->spec.seed = random_seed();
 
   if (!remix_from.empty()) {
     const std::uint64_t n = s.seq.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1081,7 +1084,8 @@ void handle_legacy_render(serve_detail::ServerCore& s, const httplib::Request& r
     if (!s.backend.render) throw std::runtime_error("render backend not configured");
     const RenderResult rr = s.backend.render(spec, {});
     s.renders.fetch_add(1, std::memory_order_relaxed);
-    send_json(res, 200, {{"ok", true}, {"out", rr.out}, {"frames", rr.frames}, {"width", rr.width}, {"height", rr.height},
+    send_json(res, 200, {{"ok", true}, {"out", rr.out}, {"latent_path", rr.latent.empty() ? nlohmann::json(nullptr) : nlohmann::json(rr.latent)},
+                         {"seed", rr.seed}, {"frames", rr.frames}, {"width", rr.width}, {"height", rr.height},
                          {"wall_ms", rr.wall_ms}, {"dit_ms", rr.dit_ms}, {"encode_ms", rr.encode_ms},
                          {"decode_ms", rr.decode_ms}, {"io_ms", rr.io_ms}, {"cache_hit", rr.cache_hit}});
   } catch (const BadRequest& e) {
@@ -1096,6 +1100,7 @@ std::optional<std::string> allowed_methods_for(const serve_detail::ServerCore& s
       p == "/v1/refmods" || single_segment_suffix(p, "/v1/models/") ||
       single_segment_between(p, "/v1/images/", "/content") ||
       single_segment_between(p, "/v1/videos/", "/content") ||
+      single_segment_between(p, "/v1/videos/", "/latent") ||
       single_segment_between(p, "/v1/videos/", "/events"))
     return "GET";
   if (p == "/free" || (p == "/render" && s.backend.allow_legacy_render) || p == "/v1/images/generations" ||
@@ -1139,6 +1144,31 @@ void send_not_found_or_405(const serve_detail::ServerCore& s, httplib::Response&
   send_json(res, 404, openai_error(404, "no route for " + std::string(method) + " " + std::string(p)));
 }
 
+void send_video_artifact(serve_detail::ServerCore& s, httplib::Response& res, const std::string& id,
+                         serve_detail::VideoArtifact kind) {
+  const bool is_latent = kind == serve_detail::VideoArtifact::latent;
+  auto lookup = s.get_video_artifact(id, kind);
+  switch (lookup.status) {
+    case serve_detail::ArtifactLookup::Status::ok:
+      if (is_latent) stream_artifact(res, std::move(lookup.file), "application/octet-stream", id + ".safetensors");
+      else stream_artifact(res, std::move(lookup.file), "video/mp4", id + ".mp4");
+      break;
+    case serve_detail::ArtifactLookup::Status::not_found:
+      send_json(res, 404, openai_error(404, "video job not found: " + id, "id"));
+      break;
+    case serve_detail::ArtifactLookup::Status::absent:
+      send_json(res, 404, openai_error(404, "video job has no saved latent (submit it with save_latent=on)", "id"));
+      break;
+    case serve_detail::ArtifactLookup::Status::failed:
+      send_json(res, 400, openai_error(400, "video job failed; no content available", "id", "video_failed"));
+      break;
+    case serve_detail::ArtifactLookup::Status::not_ready:
+      res.set_header("x-should-retry", "false");
+      send_json(res, 409, openai_error(409, "video job is not completed yet", "id"));
+      break;
+  }
+}
+
 void handle_get_route(serve_detail::ServerCore& s, const httplib::Request& req, httplib::Response& res) {
   const std::string& p = req.path;
   if (p == "/livez") { send_json(res, 200, {{"status", "ok"}, {"alive", true}}); return; }
@@ -1161,23 +1191,11 @@ void handle_get_route(serve_detail::ServerCore& s, const httplib::Request& req, 
       const std::string v = ascii_lower(req.get_param_value("variant"));
       if (!v.empty() && v != "video") throw BadRequest("unsupported variant '" + v + "'", "variant");
     }
-    const std::string id(*id_sv);
-    auto lookup = s.get_video_artifact(id);
-    switch (lookup.status) {
-      case serve_detail::ArtifactLookup::Status::ok:
-        stream_artifact(res, std::move(lookup.file), "video/mp4", id + ".mp4");
-        break;
-      case serve_detail::ArtifactLookup::Status::not_found:
-        send_json(res, 404, openai_error(404, "video job not found: " + id, "id"));
-        break;
-      case serve_detail::ArtifactLookup::Status::failed:
-        send_json(res, 400, openai_error(400, "video job failed; no content available", "id", "video_failed"));
-        break;
-      case serve_detail::ArtifactLookup::Status::not_ready:
-        res.set_header("x-should-retry", "false");
-        send_json(res, 409, openai_error(409, "video job is not completed yet", "id"));
-        break;
-    }
+    send_video_artifact(s, res, std::string(*id_sv), serve_detail::VideoArtifact::video);
+    return;
+  }
+  if (const auto id_sv = single_segment_between(p, "/v1/videos/", "/latent")) {
+    send_video_artifact(s, res, std::string(*id_sv), serve_detail::VideoArtifact::latent);
     return;
   }
   if (const auto id_sv = single_segment_between(p, "/v1/videos/", "/events")) {

@@ -5,6 +5,7 @@
 #include "engine/media.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
+#include "output_name.h"
 #include "serve/auth.h"
 
 #include <cuda_runtime.h>
@@ -102,30 +103,37 @@ struct ServerState {
 
 struct RelayCtx {
   const ProgressFn* on_progress = nullptr;
-  int last_pct = 0;
+  RenderProgress last{};
 };
 
 void relay_progress(void* raw, const tela_progress_event* ev) {
   auto* ctx = static_cast<RelayCtx*>(raw);
   if (!ctx || !ev || !ctx->on_progress || !*ctx->on_progress) return;
-  int pct = ctx->last_pct;
+  RenderProgress p = ctx->last;
+  if (ev->steps > 0) p.steps = ev->steps;
   switch (ev->stage) {
-    case TELA_STAGE_ENCODE_START: pct = 5; break;
-    case TELA_STAGE_ENCODE_DONE: pct = 15; break;
-    case TELA_STAGE_SAMPLE_START: pct = 18; break;
+    case TELA_STAGE_ENCODE_START: p.pct = 5, p.phase = "encode"; break;
+    case TELA_STAGE_ENCODE_DONE: p.pct = 15; break;
+    case TELA_STAGE_SAMPLE_START: p.pct = 18, p.phase = "sample", p.step = 0; break;
     case TELA_STAGE_BLOCK:
+      p.phase = "sample", p.step = ev->step;
       if (ev->steps > 0 && ev->blocks > 0)
-        pct = 18 + int(std::clamp((double(ev->step) + double(ev->block) / ev->blocks) / ev->steps, 0.0, 1.0) * 67.0);
+        p.pct = 18 + int(std::clamp((double(ev->step) + double(ev->block) / ev->blocks) / ev->steps, 0.0, 1.0) * 67.0);
       break;
     case TELA_STAGE_STEP_X0:
-      if (ev->steps > 0) pct = 18 + int(std::clamp(double(ev->step + 1) / ev->steps, 0.0, 1.0) * 67.0);
+      p.phase = "sample", p.step = ev->step + 1;
+      if (ev->steps > 0) p.pct = 18 + int(std::clamp(double(ev->step + 1) / ev->steps, 0.0, 1.0) * 67.0);
       break;
-    case TELA_STAGE_DECODE_START: pct = 86; break;
-    case TELA_STAGE_DECODE_DONE: pct = 95; break;
-    case TELA_STAGE_DONE: pct = 99; break;
-    default: break;
+    case TELA_STAGE_DECODE_START: p.pct = 86, p.phase = "decode"; break;
+    case TELA_STAGE_DECODE_DONE: p.pct = 95; break;
+    case TELA_STAGE_DONE: p.pct = 99, p.phase = "save"; break;
+    default: return;
   }
-  if (pct > ctx->last_pct) { ctx->last_pct = pct; (*ctx->on_progress)(pct); }
+  p.pct = std::max(p.pct, ctx->last.pct);
+  if (p.pct == ctx->last.pct && p.phase == ctx->last.phase && p.step == ctx->last.step && p.steps == ctx->last.steps)
+    return;
+  ctx->last = p;
+  (*ctx->on_progress)(p);
 }
 
 RenderResult execute_render(ServerState& st, const RenderSpec& job, const ProgressFn& on_progress) {
@@ -164,6 +172,8 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   catch (const std::exception& e) { throw BadRequest(e.what(), "video_preset"); }
 
   OwnedOutput owned;
+  fs::path latent;
+  const std::uint64_t seed = job.seed ? job.seed : random_seed();
   double fps = double(k_default_video_fps);
   {
     std::lock_guard<std::mutex> lk(st.render_mu);
@@ -178,9 +188,8 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
     }
 
     const tela_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, job.prompt,
-                                            job.width, job.height, job.frames, job.seed ? job.seed : random_seed(),
-                                            job.prompt_neg, job.cfg);
-    RelayCtx rctx{on_progress ? &on_progress : nullptr, 0};
+                                            job.width, job.height, job.frames, seed, job.prompt_neg, job.cfg);
+    RelayCtx rctx{on_progress ? &on_progress : nullptr, {}};
     if (on_progress) tela_set_progress(st.engine, &relay_progress, &rctx);
     struct Detach { tela_engine* eng; ~Detach() { tela_set_progress(eng, nullptr, nullptr); } } detach{st.engine};
 
@@ -190,14 +199,26 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
     tela_get_output_spec(st.engine, &ospec);
     if (ospec.fps > 0.f) fps = double(ospec.fps);
     owned = copy_output(out);
+    if (job.save_latent) {
+      RenderSpec resolved = job;
+      resolved.seed = seed;
+      latent = save_latent_beside(st.engine, out, ospec, parse::path_from_utf8(job.out), *job.save_latent, {},
+                                  spec_to_json(resolved).dump());
+    }
   }
   const auto io0 = Clock::now();
-  write_output_media(owned.view(), job.out, encode, fps, {}, dub_source_video(eff), job.output_compression);
+  try {
+    write_output_media(owned.view(), job.out, encode, fps, {}, dub_source_video(eff), job.output_compression);
+  } catch (...) {
+    std::error_code ec;
+    if (!latent.empty()) fs::remove(latent, ec);
+    throw;
+  }
   const tela_outputs& out = owned.meta;
   const double dit_ms = out.sample_ms;
   return RenderResult{job.out, since_ms(t0), dit_ms, out.encode_ms, out.pack_ms, out.restore_ms, out.sample_ms,
                       out.decode_ms, since_ms(io0), out.is_cache_hit != 0, out.frame_count, out.width, out.height,
-                      out.audio_samples, out.audio_rate};
+                      out.audio_samples, out.audio_rate, parse::utf8_from_path(latent), seed};
 }
 
 }
